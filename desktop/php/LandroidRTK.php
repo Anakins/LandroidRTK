@@ -61,6 +61,7 @@ $eqLogics = eqLogic::byType($plugin->getId());
             <li role="presentation" class="active"><a href="#eqlogictab" aria-controls="home" role="tab" data-toggle="tab"><i class="fas fa-tachometer-alt"></i> {{Equipement}}</a></li>
             <li role="presentation"><a href="#commandtab" aria-controls="home" role="tab" data-toggle="tab"><i class="fas fa-list"></i> {{Commandes}}</a></li>
             <li role="presentation"><a href="#scheduletab" aria-controls="home" role="tab" data-toggle="tab"><i class="fas fa-clock"></i> {{Programmation}}</a></li>
+            <li role="presentation"><a href="#maptab" aria-controls="home" role="tab" data-toggle="tab"><i class="fas fa-map"></i> {{Carte}}</a></li>
         </ul>
 
         <div class="tab-content">
@@ -96,6 +97,7 @@ $eqLogics = eqLogic::byType($plugin->getId());
                                 <div class="col-sm-6">
                                     <label class="checkbox-inline"><input type="checkbox" class="eqLogicAttr" data-l1key="isEnable" checked>{{Activer}}</label>
                                     <label class="checkbox-inline"><input type="checkbox" class="eqLogicAttr" data-l1key="isVisible" checked>{{Visible}}</label>
+                                    <label class="checkbox-inline" title="{{Cache la vignette de la carte (position du robot, rafraîchie toutes les 30 s) dans le widget}}"><input type="checkbox" class="eqLogicAttr" data-l1key="configuration" data-l2key="hideMapWidget">{{Masquer la carte du widget}}</label>
                                 </div>
                             </div>
                         </div>
@@ -156,10 +158,12 @@ $eqLogics = eqLogic::byType($plugin->getId());
                 </table>
             </div>
             <?php include_file('desktop', 'LandroidRTKScheduler', 'php', 'LandroidRTK'); ?>
+            <?php include_file('desktop', 'LandroidRTKMap', 'php', 'LandroidRTK'); ?>
         </div>
     </div>
 </div>
 
 <?php include_file('desktop', 'LandroidRTK', 'js', 'LandroidRTK'); ?>
 <?php include_file('desktop', 'LandroidRTKScheduler', 'js', 'LandroidRTK'); ?>
+<?php include_file('desktop', 'LandroidRTKMap', 'js', 'LandroidRTK'); ?>
 <?php include_file('core', 'plugin.template', 'js'); ?>

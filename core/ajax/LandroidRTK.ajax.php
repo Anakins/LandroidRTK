@@ -35,6 +35,40 @@ try {
         ajax::success(array('success' => $ok));
     }
 
+    if (init('action') == 'daemonMap') {
+        $secret = init('secret');
+        $expected = LandroidRTK::getApiKey();
+        if ($secret == '' || $secret != $expected) {
+            log::add('LandroidRTK', 'error', 'daemonMap: secret invalide reçu du démon.');
+            throw new Exception('403 - Secret invalide');
+        }
+        $map = json_decode(init('data', 'null'), true);
+        if (!is_array($map)) {
+            // Volontairement SANS le contenu : il contient des coordonnées.
+            log::add('LandroidRTK', 'error', 'daemonMap: carte RTK invalide reçue du démon.');
+            throw new Exception('Carte invalide');
+        }
+        $ok = LandroidRTK::storeMap(init('serial'), init('map_id'), $map);
+        ajax::success(array('success' => $ok));
+    }
+
+    if (init('action') == 'daemonCoverage') {
+        $secret = init('secret');
+        $expected = LandroidRTK::getApiKey();
+        if ($secret == '' || $secret != $expected) {
+            log::add('LandroidRTK', 'error', 'daemonCoverage: secret invalide reçu du démon.');
+            throw new Exception('403 - Secret invalide');
+        }
+        $cov = json_decode(init('data', 'null'), true);
+        if (!is_array($cov) || !isset($cov['coverage']) || !is_array($cov['coverage'])) {
+            // Volontairement SANS le contenu : il contient des coordonnées.
+            log::add('LandroidRTK', 'error', 'daemonCoverage: surface tondue invalide reçue du démon.');
+            throw new Exception('Surface tondue invalide');
+        }
+        $ok = LandroidRTK::storeCoverage(init('serial'), init('day'), $cov['coverage']);
+        ajax::success(array('success' => $ok));
+    }
+
     if (init('action') == 'daemonLog') {
         $secret = init('secret');
         $expected = LandroidRTK::getApiKey();
@@ -47,6 +81,10 @@ try {
         }
         ajax::success(array('success' => true));
     }
+
+    // Appels du navigateur : on ouvre la session Jeedom (cookie), nécessaire
+    // aux téléchargements directs par lien (sans apikey dans l'adresse).
+    include_file('core', 'authentification', 'php');
 
     $apikey = init('apikey');
     $expected_apikey = LandroidRTK::getApiKey();
@@ -74,6 +112,72 @@ try {
         }
         $ok = $eqLogic->refreshStatus();
         ajax::success(array('success' => $ok));
+    }
+
+    if (init('action') == 'getMapData') {
+        $eqLogic = eqLogic::byId(init('id'));
+        if (!is_object($eqLogic) || $eqLogic->getEqType_name() != 'LandroidRTK') {
+            throw new Exception(__('Équipement introuvable', __FILE__));
+        }
+        ajax::success($eqLogic->getMapData());
+    }
+
+    if (init('action') == 'dumpDiagnostic') {
+        $eqLogic = eqLogic::byId(init('id'));
+        if (!is_object($eqLogic) || $eqLogic->getEqType_name() != 'LandroidRTK') {
+            throw new Exception(__('Équipement introuvable', __FILE__));
+        }
+        ajax::success($eqLogic->dumpDiagnostic());
+    }
+
+    if (init('action') == 'saveMapPng') {
+        $eqLogic = eqLogic::byId(init('id'));
+        if (!is_object($eqLogic) || $eqLogic->getEqType_name() != 'LandroidRTK') {
+            throw new Exception(__('Équipement introuvable', __FILE__));
+        }
+        $r = $eqLogic->saveMapPng();
+        ajax::success(array('success' => $r['ok'], 'file' => $r['path'], 'message' => $r['ok'] ? '' : $r['reason']));
+    }
+
+    if (init('action') == 'downloadMapPng') {
+        $path = LandroidRTK::lastMowPng(intval(init('id')));
+        if ($path === null) {
+            throw new Exception(__('Fichier introuvable', __FILE__));
+        }
+        header('Content-Type: image/png');
+        header('Content-Disposition: attachment; filename="carte.png"');
+        header('Content-Length: ' . filesize($path));
+        readfile($path);
+        exit;
+    }
+
+    if (init('action') == 'downloadMapPoints') {
+        $eqLogic = eqLogic::byId(init('id'));
+        if (!is_object($eqLogic) || $eqLogic->getEqType_name() != 'LandroidRTK') {
+            throw new Exception(__('Équipement introuvable', __FILE__));
+        }
+        $r = LandroidRTK::mapPointsExport($eqLogic->getId(), $eqLogic->getName());
+        if ($r === null) {
+            throw new Exception(__('Aucune carte téléchargée pour le moment', __FILE__));
+        }
+        header('Content-Type: image/svg+xml; charset=utf-8');
+        header('Content-Disposition: attachment; filename="carte_points_' . date('Ymd_His') . '.svg"');
+        header('Content-Length: ' . strlen($r['svg']));
+        echo $r['svg'];
+        exit;
+    }
+
+    if (init('action') == 'downloadDiagnostic') {
+        // Téléchargement direct (session admin) d'un export déjà généré.
+        $path = LandroidRTK::findDiagnosticFile(init('file'));
+        if ($path === null) {
+            throw new Exception(__('Fichier introuvable', __FILE__));
+        }
+        header('Content-Type: application/zip');
+        header('Content-Disposition: attachment; filename="' . basename($path) . '"');
+        header('Content-Length: ' . filesize($path));
+        readfile($path);
+        exit;
     }
 
     log::add('LandroidRTK', 'error', 'ajax.php: action inconnue reçue: ' . init('action'));

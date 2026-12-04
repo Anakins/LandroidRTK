@@ -38,6 +38,17 @@ function LandroidRTK_update() {
         config::save('heartbeat', 1440, $pluginId);
     }
     config::save('log::level::LandroidRTK', '{"100":"1","200":"0","300":"0","400":"0","1000":"0","default":"0"}');
+    // Retire l'ancienne commande « Signal WiFi » (ajoutée en 1.4.0, retirée en 1.6.0).
+    try {
+        foreach (eqLogic::byType('LandroidRTK') as $eqLogic) {
+            $cmd = $eqLogic->getCmd(null, 'wifi_rssi');
+            if (is_object($cmd)) {
+                $cmd->remove();
+            }
+        }
+    } catch (\Throwable $e) {
+        log::add('LandroidRTK', 'error', 'Mise à jour : retrait de l\'ancienne commande Signal WiFi impossible (' . $e->getMessage() . ')');
+    }
     LandroidRTK::logImportant('Mise à jour du plugin Worx Vision');
 }
 

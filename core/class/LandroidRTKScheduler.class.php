@@ -335,6 +335,12 @@ class LandroidRTKScheduler {
             'time_end_cmd_id' => '',
             'margin_minutes' => '0',
             'mow_duration_minutes' => '120',
+            // Mesure du temps de tonte : attente à la station, chargé à 100 %, avant de conclure.
+            'timing_settle_minutes' => '30',
+            // Durée par forme : mesurer automatiquement les formes jamais mesurées (départs de la programmation) ;
+            // caler la notification de fin de tonte sur la durée mesurée pour la forme et l'angle de la tonte.
+            'auto_measure_enabled' => '0',
+            'duration_by_pattern' => '0',
             'spacing_days' => '1',
             // Pluie : 2 emplacements fixes, pas une liste.
             // 1) Le capteur pluie natif du robot (lecture seule, juste
@@ -356,6 +362,9 @@ class LandroidRTKScheduler {
             'condition_id_cmd_id' => '',
             'condition_cmd_id' => '',
             'battery_min_percent' => '30',
+            // Alternance des formes de coupe : active seulement avec au moins une forme dans la liste (5 au plus).
+            'pattern_rotation_enabled' => '0',
+            'pattern_rotation' => array(),
             'notifications' => array(),
         );
         if ($raw == '') {
@@ -457,6 +466,9 @@ class LandroidRTKScheduler {
         }
         if (!is_numeric($config['mow_duration_minutes']) || $config['mow_duration_minutes'] < 30 || $config['mow_duration_minutes'] > 360) {
             $errors[] = "La durée de tonte estimée doit être comprise entre 30 et 360 minutes (6h).";
+        }
+        if (!is_numeric($config['timing_settle_minutes']) || $config['timing_settle_minutes'] < 0 || $config['timing_settle_minutes'] > 60) {
+            $errors[] = "L'attente à 100 % de la mesure du temps de tonte doit être comprise entre 0 et 60 minutes.";
         }
         if (!is_numeric($config['spacing_days']) || $config['spacing_days'] < 1 || $config['spacing_days'] > 28) {
             $errors[] = "L'espacement entre 2 tontes doit être compris entre 1 et 28 jours.";
@@ -698,18 +710,21 @@ class LandroidRTKScheduler {
     /* Notifications                                                    */
     /* ---------------------------------------------------------------- */
 
-    public static function sendNotifications($config, $title, $message_html, $message_plain, $type = 'default') {
+    public static function sendNotifications($config, $title, $message_html, $message_plain, $type = 'default', $files = array()) {
         if (empty($config['notifications']) || !is_array($config['notifications'])) {
+            log::add('LandroidRTK', 'info', 'Scheduler: notification « ' . $title . ' » (type ' . $type . ') : aucun destinataire configuré.');
             return;
         }
         foreach ($config['notifications'] as $notif) {
             if (empty($notif['cmd_id'])) {
                 continue;
             }
+            $dest = $notif['cmd_id'];
             // Filtre par type : les notifications "pas de tonte" ne partent
             // que vers les destinataires qui ont coché cette case (par
             // défaut activée, pour ne rien changer aux habitudes actuelles).
             if ($type == 'no_mow' && isset($notif['notify_no_mow']) && $notif['notify_no_mow'] == '0') {
+                log::add('LandroidRTK', 'debug', "Scheduler: notification « {$title} » ignorée pour {$dest} (case « pas de tonte » décochée).");
                 continue;
             }
             // Filtre par type : les notifications d'erreur robot ne partent
@@ -717,17 +732,29 @@ class LandroidRTKScheduler {
             // défaut désactivée : c'est une nouvelle option, on ne change
             // pas les habitudes existantes sans action explicite).
             if ($type == 'error' && (!isset($notif['notify_error']) || $notif['notify_error'] != '1')) {
+                log::add('LandroidRTK', 'debug', "Scheduler: notification « {$title} » ignorée pour {$dest} (case « erreur » décochée).");
+                continue;
+            }
+            // Fin de tonte (carte en image) : option à cocher, désactivée par défaut.
+            if ($type == 'mow_end' && (!isset($notif['notify_mow_end']) || $notif['notify_mow_end'] != '1')) {
+                log::add('LandroidRTK', 'info', "Scheduler: notification « {$title} » ignorée pour {$dest} (case « fin de tonte » décochée sur cette ligne).");
                 continue;
             }
             $cmd = self::resolveCmd($notif['cmd_id']);
             if (!is_object($cmd)) {
+                log::add('LandroidRTK', 'error', "Scheduler: notification « {$title} » NON envoyée : la commande {$dest} est introuvable (supprimée ou mal saisie).");
                 continue;
             }
             $use_html = !empty($notif['html']) && $notif['html'] == '1';
             $final_title = !empty($notif['title']) ? $notif['title'] : $title;
             $final_message = $use_html ? $message_html : $message_plain;
             try {
-                $cmd->execCmd(array('title' => $final_title, 'message' => $final_message));
+                $options = array('title' => $final_title, 'message' => $final_message);
+                if ($files) {
+                    $options['files'] = $files;
+                }
+                $cmd->execCmd($options);
+                log::add('LandroidRTK', 'info', "Scheduler: notification « {$title} » (type {$type}) transmise à " . $cmd->getHumanName() . ($files ? ' avec ' . count($files) . ' fichier(s) joint(s)' : ' sans fichier') . ' (aucune erreur côté Jeedom ; la réception dépend ensuite de ce plugin).');
             } catch (\Throwable $e) {
                 log::add('LandroidRTK', 'error', 'Scheduler: échec envoi notification cmd ' . $notif['cmd_id'] . ' : ' . $e->getMessage());
             }
@@ -802,6 +829,12 @@ class LandroidRTKScheduler {
             // tonte estimée" (= la marge). Sert à détecter une pluie
             // pendant une tonte en cours (voir rain_interrupt_until).
             'current_mow_started_at' => null,
+            // Heure de départ de la dernière tonte lancée, tant que la
+            // notification de fin de tonte n'a pas été traitée.
+            'mow_end_pending' => null,
+            // Forme et angle de la tonte en cours (pour retrouver sa durée mesurée).
+            'current_mow_pattern' => null,
+            'current_mow_angle' => null,
             // Si une pluie interrompt une tonte en cours : timestamp
             // avant lequel on ignore le critère d'humidité même s'il
             // redevient favorable (le temps que le sol absorbe la pluie).
@@ -812,6 +845,8 @@ class LandroidRTKScheduler {
             'error_pending_label' => null,
             'error_pending_since' => null,
             'error_notified_label' => null,
+            // Alternance des formes : position de la prochaine forme à appliquer dans la liste.
+            'rotation_next' => 0,
         );
         if ($raw == '') {
             return $default;
@@ -962,6 +997,10 @@ class LandroidRTKScheduler {
         );
 
         $mow_duration_seconds = max(60, intval($config['mow_duration_minutes']) * 60);
+        $est = self::mowDuration($eqLogic, $config, $state);
+        if ($est['measured']) {
+            $mow_duration_seconds = $est['seconds'] + self::MOW_END_MARGIN_MIN * 60;
+        }
         $status_detail_early = null;
         if (!empty($state['current_mow_started_at']) && ($now - $state['current_mow_started_at']) <= $mow_duration_seconds) {
             $remaining_min = ceil(($mow_duration_seconds - ($now - $state['current_mow_started_at'])) / 60);
@@ -1098,9 +1137,665 @@ class LandroidRTKScheduler {
         return array('rows' => $rows, 'all_ok' => $all_ok);
     }
 
+    // Marge ajoutée à la durée de tonte paramétrée avant d'envoyer la
+    // notification de fin de tonte (carte en image).
+    const MOW_END_MARGIN_MIN = 30;
+    const MOW_END_MAX_WAIT_S = 43200;
+    // Statuts (libellés de worx_helper.py) où le robot est encore au travail.
+    const ACTIVE_STATUS_LABELS = array(
+        'Tond la pelouse', 'Coupe les bordures', 'Démarrage', 'Départ de la station',
+        'Retour à la station', 'Recherche de la station', 'Recherche du fil', 'Suivi du fil',
+        'Recherche de zone', 'Recherche de la zone', 'Apprentissage de zone',
+        'Sortie de la limite virtuelle', 'Déplacement vers la zone', 'Franchissement de bordure',
+        'Exploration de la pelouse', 'Contrôle à distance',
+    );
+
+    /**
+     * Ce que dit le robot de sa tâche de tonte depuis l'instant $since : 'known' (une tâche ouverte a été vue depuis),
+     * 'active' (tâche encore ouverte : tonte en cours, y compris recharge au milieu), 'ended' (tâche refermée : tonte
+     * terminée), 'ended_at'. Sans information de tâche, 'known' est faux : on retombe sur les durées paramétrées.
+     */
+    public static function taskSince($eqLogic, $since) {
+        $r = array('known' => false, 'active' => false, 'ended' => false, 'ended_at' => null);
+        $s = LandroidRTK::progressTask($eqLogic->getId());
+        if ($s === null || $s['last_active'] === null || $s['last_active'] < intval($since) - 120) {
+            return $r;
+        }
+        $r['known'] = true;
+        $r['active'] = $s['active'];
+        if (!$s['active'] && $s['ended_at'] !== null && $s['ended_at'] >= $s['last_active']) {
+            $r['ended'] = true;
+            $r['ended_at'] = $s['ended_at'];
+        }
+        return $r;
+    }
+
+    // Notification « fin de tonte » : seulement les jours où le planificateur
+    // a réellement lancé une tonte. Envoyée une seule fois, à
+    // départ + durée de tonte paramétrée + 30 min, avec la carte en PNG si
+    // elle a pu être dessinée (sinon texte seul).
+    public static function checkMowEnd($eqLogic, $config) {
+        try {
+            $state = self::getState($eqLogic);
+            if (empty($state['mow_end_pending'])) {
+                return;
+            }
+            $started = intval($state['mow_end_pending']);
+            $now = time();
+            $dur = self::mowDuration($eqLogic, $config, $state);
+            $duration = $dur['seconds'];
+
+            // Automatique : le robot indique lui-même si la tâche de tonte est terminée (pourcentage tondu, tâche
+            // refermée). Une recharge au milieu de la tonte laisse la tâche ouverte : pas de fausse fin. Les durées
+            // paramétrées ne servent que si le robot ne donne aucune information de tâche.
+            $task = self::taskSince($eqLogic, $started);
+            $auto = false;
+            if ($task['known']) {
+                if ($now - $started >= self::MOW_END_MAX_WAIT_S) {
+                    $state['mow_end_pending'] = null;
+                    self::saveState($eqLogic, $state);
+                    log::add('LandroidRTK', 'info', 'Scheduler (' . $eqLogic->getHumanName() . '): notification de fin de tonte abandonnée (tâche de tonte toujours ouverte 12 h après le départ).');
+                    return;
+                }
+                if ($task['active']) {
+                    log::add('LandroidRTK', 'debug', 'Scheduler (' . $eqLogic->getHumanName() . '): fin de tonte en attente, la tâche de tonte du robot est encore ouverte.');
+                    return;
+                }
+                $st_cmd = $eqLogic->getCmd(null, 'status');
+                $st_val = is_object($st_cmd) ? trim((string) $st_cmd->execCmd()) : '';
+                if (in_array($st_val, self::ACTIVE_STATUS_LABELS, true)) {
+                    return;   // tâche refermée mais le robot rentre encore : on attend qu'il soit posé
+                }
+                $auto = true;
+            }
+            if (!$auto && $now < $started + $duration + self::MOW_END_MARGIN_MIN * 60) {
+                return;
+            }
+            // Notification périmée (plus de 12 h après l'heure prévue, par exemple
+            // après une mise à jour du plugin ou un Jeedom arrêté) : on l'abandonne
+            // sans rien envoyer, la carte du jour ne correspondrait plus à cette tonte.
+            if (!$auto && $now - ($started + $duration + self::MOW_END_MARGIN_MIN * 60) >= self::MOW_END_MAX_WAIT_S) {
+                $state['mow_end_pending'] = null;
+                self::saveState($eqLogic, $state);
+                log::add('LandroidRTK', 'info', 'Scheduler (' . $eqLogic->getHumanName() . '): notification de fin de tonte abandonnée (plus de 12 h après l\'heure prévue).');
+                return;
+            }
+            // On n'attend que si le robot travaille encore (tonte, départ,
+            // retour...) : on repasse à chaque cycle. À la station, en erreur,
+            // en pause, inactif ou de statut inconnu : on envoie tout de suite.
+            // Au-delà de 12 h de retard, on abandonne cette notification.
+            $status_cmd = $eqLogic->getCmd(null, 'status');
+            $status_val = is_object($status_cmd) ? trim((string) $status_cmd->execCmd()) : '';
+            $due = $started + $duration + self::MOW_END_MARGIN_MIN * 60;
+            if (!$auto && in_array($status_val, self::ACTIVE_STATUS_LABELS, true)) {
+                if ($now - $due < self::MOW_END_MAX_WAIT_S) {
+                    log::add('LandroidRTK', 'debug', 'Scheduler (' . $eqLogic->getHumanName() . '): fin de tonte en attente, statut du robot : « ' . $status_val . ' ».');
+                    return;
+                }
+                $state['mow_end_pending'] = null;
+                self::saveState($eqLogic, $state);
+                log::add('LandroidRTK', 'info', 'Scheduler (' . $eqLogic->getHumanName() . '): notification de fin de tonte abandonnée (robot toujours en activité 12 h après l\'heure prévue).');
+                return;
+            }
+            $state['mow_end_pending'] = null;
+            self::saveState($eqLogic, $state);
+
+            // Même récapitulatif que la notification de départ : météo,
+            // température, humidité, batterie (valeurs actuelles).
+            if ($auto) {
+                $parts = array(
+                    "🏁 {$eqLogic->getName()} a terminé la tonte.",
+                    "⏱️ Départ à " . date('H:i', $started) . ', fin à ' . date('H:i', $task['ended_at']) . ' (' . self::fmtDuration(max(0, $task['ended_at'] - $started)) . ', recharges comprises).',
+                );
+            } else {
+                $parts = array(
+                    "🏁 La période de tonte paramétrée de {$eqLogic->getName()} vient de s'achever.",
+                    "⏱️ Départ à " . date('H:i', $started) . ', durée de tonte ' . intval(round($duration / 60)) . ' min'
+                        . ($dur['measured'] ? ' (mesurée pour cette forme et cet angle, ' . $dur['count'] . ' mesure' . ($dur['count'] > 1 ? 's' : '') . ')' : ' (estimée)')
+                        . ' + ' . self::MOW_END_MARGIN_MIN . ' min de marge.',
+                );
+            }
+            // Forme et angle réglés sur le robot à la fin de la tonte.
+            $pattern_line = self::patternLine($eqLogic);
+            if ($pattern_line !== null) {
+                $parts[] = $pattern_line;
+            }
+            $parts = array_merge($parts, self::recapParts($eqLogic, $config));
+            $msg = self::buildDualMessage($parts);
+            $files = array();
+            $png = $eqLogic->saveMapPng();
+            if ($png['ok']) {
+                $files[] = $png['path'];
+            } else {
+                log::add('LandroidRTK', 'info', 'Scheduler (' . $eqLogic->getHumanName() . '): carte non jointe à la notification de fin de tonte (' . $png['reason'] . '), texte seul.');
+            }
+            log::add('LandroidRTK', 'info', 'Scheduler (' . $eqLogic->getHumanName() . '): notification de fin de tonte envoyée (' . ($auto ? 'tâche du robot terminée' : 'durée paramétrée écoulée') . ', statut du robot : « ' . $status_val . ' », image ' . ($files ? 'jointe' : 'absente') . ').');
+            self::sendNotifications($config, strtoupper($eqLogic->getName()) . ' - FIN DE TONTE', $msg['html'], $msg['plain'], 'mow_end', $files);
+        } catch (\Throwable $e) {
+            log::add('LandroidRTK', 'error', 'Scheduler: notification de fin de tonte : ' . get_class($e) . ': ' . $e->getMessage());
+        }
+    }
+
+    // Lignes de récapitulatif communes aux notifications : météo, température,
+    // humidité, batterie (valeurs actuelles).
+    private static function recapParts($eqLogic, $config) {
+        $parts = array();
+        if (!empty($config['condition_id_cmd_id'])) {
+            $condition_id = self::getCmdValue($config['condition_id_cmd_id']);
+            $parts[] = self::getEmoji($condition_id) . ' ' . self::getConditionLabel($config);
+        }
+        if (!empty($config['temperature_cmd_id'])) {
+            $temp_val = self::getTemperatureValue($config);
+            if ($temp_val !== null && $temp_val !== '') {
+                $parts[] = "🌡️ La température est de {$temp_val}°C.";
+            }
+        }
+        if (!empty($config['humidity_cmd_id'])) {
+            $humidity_val = self::getCmdValue($config['humidity_cmd_id']);
+            if ($humidity_val !== null && $humidity_val !== '') {
+                $parts[] = "💧 L'humidité est de {$humidity_val}%.";
+            }
+        }
+        $battery_val = self::getBatteryValue($eqLogic);
+        if (is_numeric($battery_val)) {
+            $parts[] = "🔋 Batterie : {$battery_val}%.";
+        }
+        return $parts;
+    }
+
+    /* ---------------------------------------------------------------- */
+    /* Alternance des formes de coupe (forme + angle) entre les tontes     */
+    /* ---------------------------------------------------------------- */
+
+    const ROTATION_MAX = 5;
+
+    /**
+     * Entrées valides de la liste, dans l'ordre, au plus ROTATION_MAX : array(array('type' => int, 'angle' => int|null)).
+     * Naturel (0) n'a pas d'angle ; les autres formes exigent un angle de 0 à 359. Les lignes invalides sont ignorées.
+     */
+    public static function rotationEntries($config) {
+        $out = array();
+        $list = (is_array($config) && isset($config['pattern_rotation']) && is_array($config['pattern_rotation'])) ? $config['pattern_rotation'] : array();
+        foreach ($list as $row) {
+            if (!is_array($row) || !isset($row['type']) || !is_numeric($row['type'])) {
+                continue;
+            }
+            $type = intval($row['type']);
+            if (!isset(LandroidRTK::CUT_PATTERNS[$type])) {
+                continue;
+            }
+            $angle = null;
+            if ($type !== 0) {
+                if (!isset($row['angle']) || !is_numeric($row['angle']) || intval($row['angle']) < 0 || intval($row['angle']) > 359) {
+                    continue;
+                }
+                $angle = intval($row['angle']);
+            }
+            $out[] = array('type' => $type, 'angle' => $angle);
+            if (count($out) >= self::ROTATION_MAX) {
+                break;
+            }
+        }
+        return $out;
+    }
+
+    /** Erreurs de la liste de formes (vide si tout va bien, ou si l'alternance est désactivée). */
+    public static function rotationErrors($config) {
+        $errors = array();
+        if (empty($config['pattern_rotation_enabled']) || $config['pattern_rotation_enabled'] != '1') {
+            return $errors;
+        }
+        $list = (isset($config['pattern_rotation']) && is_array($config['pattern_rotation'])) ? $config['pattern_rotation'] : array();
+        if (count(self::rotationEntries($config)) === 0) {
+            $errors[] = "Alternance des formes : ajoutez au moins une forme valide à la liste (forme + angle de 0 à 359°, sauf Naturel) pour l'activer.";
+        } elseif (count($list) > self::ROTATION_MAX) {
+            $errors[] = 'Alternance des formes : ' . self::ROTATION_MAX . ' formes au maximum.';
+        }
+        return $errors;
+    }
+
+    /** Texte « Parallèle, angle 169° » ou « Naturel » (pas d'angle). */
+    public static function patternText($label, $angle) {
+        $label = trim((string) $label);
+        if ($label === '') {
+            return '';
+        }
+        if ($label === LandroidRTK::CUT_PATTERNS[0] || $angle === null || $angle === '' || !is_numeric($angle)) {
+            return $label;
+        }
+        return $label . ', angle ' . intval($angle) . '°';
+    }
+
+    /** Ligne de notification avec la forme et l'angle ACTUELS du robot (valeurs lues juste avant l'envoi). */
+    public static function patternLine($eqLogic) {
+        $p = $eqLogic->getCmd(null, 'pattern');
+        $a = $eqLogic->getCmd(null, 'angle');
+        $label = is_object($p) ? trim((string) $p->execCmd()) : '';
+        $angle = is_object($a) ? $a->execCmd() : null;
+        $text = self::patternText($label, $angle);
+        return $text === '' ? null : '🧩 Forme de tonte : ' . $text . '.';
+    }
+
+    /**
+     * Forme à afficher pour la prochaine tonte : array('mode' => 'next'|'current'|null, 'text' => ...).
+     * 'next' : prochaine forme de la liste (alternance active) ; 'current' : forme réglée actuellement sur le robot.
+     */
+    public static function patternInfo($eqLogic, $config) {
+        $next = self::rotationNext($eqLogic, $config);
+        if ($next !== null) {
+            return array('mode' => 'next', 'text' => $next['text']);
+        }
+        $p = $eqLogic->getCmd(null, 'pattern');
+        $a = $eqLogic->getCmd(null, 'angle');
+        $text = self::patternText(is_object($p) ? $p->execCmd() : '', is_object($a) ? $a->execCmd() : null);
+        return $text === '' ? array('mode' => null, 'text' => '') : array('mode' => 'current', 'text' => $text);
+    }
+
+    /** Prochaine forme de la liste, ou null si l'alternance est désactivée : array('index', 'type', 'angle', 'text'). */
+    public static function rotationNext($eqLogic, $config) {
+        if (empty($config['pattern_rotation_enabled']) || $config['pattern_rotation_enabled'] != '1') {
+            return null;
+        }
+        $entries = self::rotationEntries($config);
+        if (!$entries) {
+            return null;
+        }
+        $state = self::getState($eqLogic);
+        $idx = intval($state['rotation_next']) % count($entries);
+        $e = $entries[$idx];
+        return array('index' => $idx, 'type' => $e['type'], 'angle' => $e['angle'],
+            'text' => self::patternText(LandroidRTK::CUT_PATTERNS[$e['type']], $e['angle']));
+    }
+
+    /**
+     * Applique la prochaine forme de la liste avant un départ de tonte du plugin (jamais pour une reprise après pluie).
+     * Ne change rien si le robot n'est pas à la station. Passe à la forme suivante seulement si Worx a confirmé.
+     * Retourne null (alternance inactive ou non applicable) ou array('ok' => bool, 'text' => ..., 'reason' => ...).
+     */
+    private static function applyRotation($eqLogic, $config, &$state) {
+        $next = self::rotationNext($eqLogic, $config);
+        if ($next === null) {
+            return null;
+        }
+        $st = $eqLogic->getCmd(null, 'status');
+        $label = is_object($st) ? trim((string) $st->execCmd()) : '';
+        if (!in_array($label, self::DOCKED_LABELS, true)) {
+            log::add('LandroidRTK', 'info', 'Scheduler (' . $eqLogic->getHumanName() . '): alternance des formes ignorée, le robot n\'est pas à la station (statut « ' . $label . ' »).');
+            return array('ok' => false, 'text' => $next['text'], 'reason' => 'le robot n\'était pas à la station');
+        }
+        $r = $eqLogic->setCutPattern($next['type'], $next['angle']);
+        if ($r === null) {
+            log::add('LandroidRTK', 'error', 'Scheduler (' . $eqLogic->getHumanName() . '): alternance des formes : la forme « ' . $next['text'] . ' » n\'a pas pu être appliquée (voir les messages Worx ci-dessus), la forme actuelle est conservée.');
+            return array('ok' => false, 'text' => $next['text'], 'reason' => 'Worx n\'a pas confirmé le changement');
+        }
+        $n = count(self::rotationEntries($config));
+        $state['rotation_next'] = ($next['index'] + 1) % $n;
+        log::add('LandroidRTK', 'info', 'Scheduler (' . $eqLogic->getHumanName() . '): alternance des formes : « ' . $next['text'] . ' » appliquée (' . ($r['changed'] ? 'modifiée' : 'déjà réglée') . ').');
+        if ($r['changed']) {
+            sleep(10);   // laisse le robot recevoir ses nouveaux réglages avant le départ
+        }
+        return array('ok' => true, 'text' => $next['text'], 'reason' => null,
+            'label' => LandroidRTK::CUT_PATTERNS[$next['type']], 'angle' => $next['angle']);
+    }
+
+    /* ---------------------------------------------------------------- */
+    /* Mesure du temps de tonte (lancée à la main depuis l'onglet)        */
+    /* ---------------------------------------------------------------- */
+
+    // Attente à la station, chargé à 100 %, avant de conclure la mesure : réglable (0 à 60 min, 30 par défaut).
+    private static function timingSettleS($eqLogic) {
+        $c = self::getConfig($eqLogic);
+        $m = is_numeric($c['timing_settle_minutes']) ? intval($c['timing_settle_minutes']) : 30;
+        return max(0, min(60, $m)) * 60;
+    }
+    const TIMING_MAX_S = 43200;         // abandon d'une mesure après 12 h
+    const TIMING_LEAVE_MAX_S = 600;     // le robot doit avoir quitté la station dans les 10 min
+    const TIMING_DOCKED_MAX_S = 10800;  // à la station depuis 3 h sans repartir : fini, même sans 100 %
+    const TIMING_HISTORY_MAX = 15;      // 5 formes en rotation (maximum) × 3 mesures utilisées pour la moyenne
+    const DOCKED_LABELS = array('Dans la station', 'En charge');
+    // Statuts sans information sur la position du robot (démon qui redémarre, perte de connexion) : ignorés par la mesure,
+    // sinon une station → « Hors ligne/Inconnu » → station compterait un faux retour.
+    const TIMING_IGNORED_LABELS = array('Hors ligne', 'Inconnu');
+
+    private static function readJsonConfig($eqLogic, $key, $default) {
+        $v = json_decode((string) $eqLogic->getConfiguration($key, ''), true);
+        return is_array($v) ? $v : $default;
+    }
+
+    private static function saveJsonConfig($eqLogic, $key, $value) {
+        $eqLogic->setConfiguration($key, json_encode($value));
+        $eqLogic->save();
+    }
+
+    public static function getTimingHistory($eqLogic) {
+        return self::readJsonConfig($eqLogic, 'mowing_timing_history', array());
+    }
+
+    /** Supprime une mesure de l'historique (repérée par son heure de départ, unique). Retourne true si elle existait. */
+    public static function deleteTimingEntry($eqLogic, $start) {
+        $history = self::getTimingHistory($eqLogic);
+        $kept = array();
+        foreach ($history as $h) {
+            if (!(is_array($h) && isset($h['start']) && intval($h['start']) === intval($start))) {
+                $kept[] = $h;
+            }
+        }
+        if (count($kept) === count($history)) {
+            return false;
+        }
+        self::saveJsonConfig($eqLogic, 'mowing_timing_history', $kept);
+        return true;
+    }
+
+    private static function fmtDuration($s) {
+        $m = intval(round($s / 60));
+        return $m >= 60 ? (intval($m / 60) . ' h ' . sprintf('%02d', $m % 60)) : ($m . ' min');
+    }
+
+    /** Forme de tonte actuellement réglée sur le robot (« Parallèle »…), ou null si inconnue. */
+    private static function currentPattern($eqLogic) {
+        $cmd = $eqLogic->getCmd(null, 'pattern');
+        $v = is_object($cmd) ? trim((string) $cmd->execCmd()) : '';
+        return ($v === '') ? null : $v;
+    }
+
+    /** Angle normalisé pour comparer des formes : '' (Naturel ou inconnu) ou entier en texte (« 349 »). */
+    private static function normAngle($angle) {
+        return (is_numeric($angle) && trim((string) $angle) !== '') ? (string) intval(round(floatval($angle))) : '';
+    }
+
+    /** Même forme et même angle ? Naturel n'a pas d'angle : seule la forme compte. */
+    private static function samePattern($l1, $a1, $l2, $a2) {
+        if (trim((string) $l1) === '' || trim((string) $l2) === '' || trim((string) $l1) !== trim((string) $l2)) {
+            return false;
+        }
+        return trim((string) $l1) === LandroidRTK::CUT_PATTERNS[0] || self::normAngle($a1) === self::normAngle($a2);
+    }
+
+    /**
+     * Durée mesurée (départ → dernier retour, recharges comprises) pour cette forme et cet angle : moyenne des 3 mesures
+     * les plus récentes (plus récentes en premier dans l'historique). Retourne array('seconds' => int, 'count' => int) ou null.
+     */
+    public static function measuredDuration($eqLogic, $label, $angle) {
+        if (trim((string) $label) === '') {
+            return null;
+        }
+        $vals = array();
+        foreach (self::getTimingHistory($eqLogic) as $h) {
+            if (!is_array($h) || !isset($h['total_s']) || intval($h['total_s']) < 300) {
+                continue;   // mesure absurdement courte (arrêtée tout de suite) : ignorée
+            }
+            if (self::samePattern($label, $angle, isset($h['pattern']) ? $h['pattern'] : '', isset($h['angle']) ? $h['angle'] : '')) {
+                $vals[] = intval($h['total_s']);
+                if (count($vals) >= 3) {
+                    break;
+                }
+            }
+        }
+        return $vals ? array('seconds' => intval(round(array_sum($vals) / count($vals))), 'count' => count($vals)) : null;
+    }
+
+    /**
+     * Durée de tonte à attendre avant la notification de fin (hors marge) pour la tonte démarrée : celle mesurée pour sa
+     * forme et son angle si l'option est cochée et qu'une mesure existe, sinon la durée estimée du réglage.
+     * Retourne array('seconds' => int, 'measured' => bool, 'count' => int).
+     */
+    public static function mowDuration($eqLogic, $config, $state) {
+        $fallback = array('seconds' => max(60, intval($config['mow_duration_minutes']) * 60), 'measured' => false, 'count' => 0);
+        if (empty($config['duration_by_pattern']) || $config['duration_by_pattern'] != '1') {
+            return $fallback;
+        }
+        $m = self::measuredDuration($eqLogic, isset($state['current_mow_pattern']) ? $state['current_mow_pattern'] : null,
+            isset($state['current_mow_angle']) ? $state['current_mow_angle'] : null);
+        if ($m === null) {
+            return $fallback;
+        }
+        return array('seconds' => max(60, min(self::TIMING_MAX_S, $m['seconds'])), 'measured' => true, 'count' => $m['count']);
+    }
+
+    /** Forme et angle réglés sur le robot (commandes), pour une tonte qui part sans changement de forme. */
+    private static function robotPatternAndAngle($eqLogic) {
+        $a = $eqLogic->getCmd(null, 'angle');
+        return array(self::currentPattern($eqLogic), is_object($a) ? trim((string) $a->execCmd()) : '');
+    }
+
+    /** Mesure automatique (sans bouton, sans notification de départ) d'une tonte lancée par la programmation. */
+    private static function beginAutoTiming($eqLogic, $now, $label, $angle) {
+        $t = self::readJsonConfig($eqLogic, 'mowing_timing', array());
+        if (!empty($t['running'])) {
+            return false;   // une mesure est déjà en cours : on ne la remplace pas
+        }
+        $t = array('running' => true, 'auto' => true, 'started_at' => $now,
+            'angle' => (self::normAngle($angle) === '' ? null : self::normAngle($angle)), 'pattern' => $label,
+            'left' => false, 'docked' => true, 'out_ts' => $now, 'out_total' => 0, 'returns' => 0,
+            'last_return' => null, 'full_since' => null);
+        self::saveJsonConfig($eqLogic, 'mowing_timing', $t);
+        return true;
+    }
+
+    /** Mesure en cours + historique, pour l'onglet. */
+    public static function timingInfo($eqLogic) {
+        $t = self::readJsonConfig($eqLogic, 'mowing_timing', array());
+        $running = !empty($t['running']);
+        return array(
+            'running' => $running,
+            'started_at' => $running ? intval($t['started_at']) : null,
+            'angle' => $running && isset($t['angle']) ? $t['angle'] : null,
+            'pattern' => $running && isset($t['pattern']) ? $t['pattern'] : null,
+            'auto' => $running && !empty($t['auto']),
+            'returns' => $running ? intval($t['returns']) : 0,
+            'docked' => $running ? !empty($t['docked']) : null,
+            'history' => self::getTimingHistory($eqLogic),
+            'now' => time(),
+        );
+    }
+
+    /**
+     * Lance le robot et démarre la mesure à cet instant. Envoie les
+     * notifications de départ habituelles, avec la mention « mesure ».
+     */
+    public static function startTiming($eqLogic) {
+        $t = self::readJsonConfig($eqLogic, 'mowing_timing', array());
+        if (!empty($t['running'])) {
+            throw new Exception('Une mesure est déjà en cours (depuis ' . date('H:i', intval($t['started_at'])) . '). Annulez-la d\'abord si nécessaire.');
+        }
+        $status_cmd = $eqLogic->getCmd(null, 'status');
+        $status_val = is_object($status_cmd) ? trim((string) $status_cmd->execCmd()) : '';
+        if (!in_array($status_val, self::DOCKED_LABELS, true)) {
+            throw new Exception('Le robot doit être à la station pour lancer une mesure (statut actuel : « ' . $status_val . ' »).');
+        }
+        $config = self::getConfig($eqLogic);
+        $angle_cmd = $eqLogic->getCmd(null, 'angle');
+        $angle = is_object($angle_cmd) ? trim((string) $angle_cmd->execCmd()) : '';
+        $now = time();
+
+        $t = array('running' => true, 'started_at' => $now, 'angle' => ($angle === '' ? null : $angle),
+            'pattern' => self::currentPattern($eqLogic),
+            'left' => false, 'docked' => true, 'out_ts' => $now, 'out_total' => 0, 'returns' => 0,
+            'last_return' => null, 'full_since' => null);
+        self::saveJsonConfig($eqLogic, 'mowing_timing', $t);
+
+        $parts = array(
+            "⏱️ Mesure du temps de tonte lancée à la demande (bouton du plugin). Les conditions habituelles (météo, humidité, horaires) n'ont PAS été vérifiées : elles peuvent ne pas être réunies.",
+            "✂️ {$eqLogic->getName()} va tondre la pelouse.",
+        );
+        if ($t['angle'] !== null || $t['pattern'] !== null) {
+            $parts[] = '📐 ' . ($t['pattern'] !== null ? 'Forme de tonte : ' . $t['pattern'] . ($t['angle'] !== null ? ', angle ' : '.') : 'Angle de coupe : ') . ($t['angle'] !== null ? $t['angle'] . '°.' : '');
+        }
+        $parts = array_merge($parts, self::recapParts($eqLogic, $config));
+        $msg = self::buildDualMessage($parts);
+
+        if (!$eqLogic->doAction('start')) {
+            self::saveJsonConfig($eqLogic, 'mowing_timing', array());
+            throw new Exception('Le robot n\'a pas pu être lancé (voir les logs LandroidRTK). Aucune mesure en cours.');
+        }
+        self::sendNotifications($config, strtoupper($eqLogic->getName()) . ' - MESURE DU TEMPS DE TONTE', $msg['html'], $msg['plain']);
+
+        // Cette tonte compte comme celle du jour : le planificateur ne repart pas en plus.
+        $state = self::getState($eqLogic);
+        $state['last_mow_date'] = date('Y-m-d', $now);
+        $state['current_mow_started_at'] = $now;
+        $state['current_mow_pattern'] = $t['pattern'];
+        $state['current_mow_angle'] = $t['angle'];
+        $state['mow_end_pending'] = null;
+        self::saveState($eqLogic, $state);
+        log::add('LandroidRTK', 'info', 'Scheduler (' . $eqLogic->getHumanName() . '): mesure du temps de tonte lancée (forme ' . ($t['pattern'] === null ? '?' : $t['pattern']) . ', angle ' . ($t['angle'] === null ? '?' : $t['angle'] . '°') . ').');
+        return self::timingInfo($eqLogic);
+    }
+
+    public static function cancelTiming($eqLogic, $reason = 'annulée') {
+        $t = self::readJsonConfig($eqLogic, 'mowing_timing', array());
+        if (empty($t['running'])) {
+            return;
+        }
+        // Pierre tombale : une mesure annulée ne peut plus être ressuscitée par un processus (démon, cron) qui
+        // aurait chargé l'équipement avant l'annulation et réécrirait son ancien état « en cours ».
+        cache::set(self::timingCancelKey($eqLogic), intval($t['started_at']));
+        self::saveJsonConfig($eqLogic, 'mowing_timing', array());
+        log::add('LandroidRTK', 'info', 'Scheduler (' . $eqLogic->getHumanName() . '): mesure du temps de tonte ' . $reason . '.');
+    }
+
+    private static function timingCancelKey($eqLogic) {
+        return 'LandroidRTK::timing_cancelled::' . intval($eqLogic->getId());
+    }
+
+    /** Vrai si cette mesure (identifiée par son heure de départ) a été annulée. */
+    private static function isTimingCancelled($eqLogic, $t) {
+        $v = cache::byKey(self::timingCancelKey($eqLogic))->getValue('');
+        return $v !== '' && $v !== null && intval($v) === intval(isset($t['started_at']) ? $t['started_at'] : 0);
+    }
+
+    /** Appelée avec le statut courant du robot (démon, rafraîchissement, cron). */
+    public static function trackTimingFromCmds($eqLogic) {
+        $status_cmd = $eqLogic->getCmd(null, 'status');
+        $bat_cmd = $eqLogic->getCmd(null, 'battery');
+        self::trackTiming($eqLogic, is_object($status_cmd) ? trim((string) $status_cmd->execCmd()) : '',
+            is_object($bat_cmd) ? $bat_cmd->execCmd() : null);
+    }
+
+    public static function trackTiming($eqLogic, $label, $battery) {
+        try {
+            $t = self::readJsonConfig($eqLogic, 'mowing_timing', array());
+            if (empty($t['running']) || !is_string($label) || $label === '') {
+                return;
+            }
+            if (self::isTimingCancelled($eqLogic, $t)) {
+                // Réécrite par un ancien état après l'annulation : on l'efface sans rien enregistrer.
+                self::saveJsonConfig($eqLogic, 'mowing_timing', array());
+                log::add('LandroidRTK', 'info', 'Scheduler (' . $eqLogic->getHumanName() . '): mesure annulée par l\'utilisateur réapparue (état périmé) : supprimée.');
+                return;
+            }
+            $now = time();
+            $started = intval($t['started_at']);
+            if ($now - $started > self::TIMING_MAX_S) {
+                self::cancelTiming($eqLogic, 'abandonnée (plus de 12 h)');
+                return;
+            }
+            if (in_array($label, self::TIMING_IGNORED_LABELS, true)) {
+                return;
+            }
+            $docked = in_array($label, self::DOCKED_LABELS, true);
+            $full = is_numeric($battery) && floatval($battery) >= 100;
+            $changed = false;
+            // Tâche de tonte du robot : tant qu'elle est ouverte, une pause à la station est une recharge ; sa fermeture
+            // marque la vraie fin. Sans information de tâche, on garde la règle « chargé à 100 % et ne repart pas ».
+            $task = self::taskSince($eqLogic, $started);
+
+            if (empty($t['left'])) {
+                if (!$docked) {
+                    $t['left'] = true;
+                    $t['docked'] = false;
+                    $changed = true;
+                } elseif ($now - $started > self::TIMING_LEAVE_MAX_S) {
+                    self::cancelTiming($eqLogic, 'abandonnée (le robot n\'a pas quitté la station)');
+                    return;
+                }
+            } elseif ($docked && empty($t['docked'])) {
+                $t['returns'] = intval($t['returns']) + 1;
+                $t['out_total'] = intval($t['out_total']) + ($now - intval($t['out_ts']));
+                $t['last_return'] = $now;
+                $t['docked'] = true;
+                $t['full_since'] = $full ? $now : null;
+                $changed = true;
+            } elseif (!$docked && !empty($t['docked'])) {
+                $t['docked'] = false;
+                $t['out_ts'] = $now;
+                $t['full_since'] = null;
+                $changed = true;
+            } elseif ($docked) {
+                if (empty($t['full_since']) && $full) {
+                    $t['full_since'] = $now;
+                    $changed = true;
+                }
+                if ($task['known']) {
+                    $finished = $task['ended'] || ($now - intval($t['last_return']) >= self::TIMING_DOCKED_MAX_S);
+                } else {
+                    $finished = (!empty($t['full_since']) && $now - intval($t['full_since']) >= self::timingSettleS($eqLogic))
+                        || ($now - intval($t['last_return']) >= self::TIMING_DOCKED_MAX_S);
+                }
+                if ($finished) {
+                    self::finishTiming($eqLogic, $t);
+                    return;
+                }
+            }
+            if ($changed) {
+                self::saveJsonConfig($eqLogic, 'mowing_timing', $t);
+            }
+        } catch (\Throwable $e) {
+            log::add('LandroidRTK', 'error', 'trackTiming(): ' . get_class($e) . ': ' . $e->getMessage());
+        }
+    }
+
+    private static function finishTiming($eqLogic, $t) {
+        if (self::isTimingCancelled($eqLogic, $t)) {
+            return;   // jamais d'entrée dans l'historique pour une mesure annulée
+        }
+        $started = intval($t['started_at']);
+        $last = intval($t['last_return']);
+        // Mesure lancée avant que la forme soit enregistrée : on prend la forme réglée actuellement sur le robot.
+        $pattern = array_key_exists('pattern', $t) ? $t['pattern'] : self::currentPattern($eqLogic);
+        $entry = array('start' => $started, 'end' => $last, 'pattern' => $pattern, 'angle' => $t['angle'],
+            'total_s' => max(0, $last - $started), 'out_s' => intval($t['out_total']), 'returns' => intval($t['returns']));
+        if (!empty($t['auto'])) {
+            $entry['auto'] = true;
+        }
+        $history = self::getTimingHistory($eqLogic);
+        array_unshift($history, $entry);
+        $history = array_slice($history, 0, self::TIMING_HISTORY_MAX);
+        self::saveJsonConfig($eqLogic, 'mowing_timing_history', $history);
+        self::saveJsonConfig($eqLogic, 'mowing_timing', array());
+
+        if (!empty($t['auto'])) {
+            // Mesure automatique : pas de notification en plus de celle de fin de tonte ; la durée est mémorisée pour la forme.
+            log::add('LandroidRTK', 'info', 'Scheduler (' . $eqLogic->getHumanName() . '): mesure automatique terminée pour « ' . self::patternText($entry['pattern'], $entry['angle']) . ' » : ' . self::fmtDuration($entry['total_s']) . ' au total (' . self::fmtDuration($entry['out_s']) . ' hors station, ' . $entry['returns'] . ' retour(s)). Mémorisée pour les prochaines tontes de cette forme.');
+            return;
+        }
+        $recharges = max(0, $entry['returns'] - 1);
+        $parts = array(
+            "⏱️ Mesure du temps de tonte terminée.",
+            '📐 Forme de tonte : ' . ($entry['pattern'] === null ? 'inconnue' : $entry['pattern']) . ', angle : ' . ($entry['angle'] === null ? 'inconnu' : $entry['angle'] . '°') . '.',
+            '✂️ Durée de tonte (hors station) : ' . self::fmtDuration($entry['out_s']) . '.',
+            '🕒 Durée totale (départ → dernier retour) : ' . self::fmtDuration($entry['total_s']) . '.',
+            '🔌 Retours à la station : ' . $entry['returns'] . ' (dont ' . $recharges . ' recharge(s) en cours de tonte).',
+            '🏁 Dernier retour à ' . date('H:i', $last) . ', confirmé après ' . intval(self::timingSettleS($eqLogic) / 60) . ' min en charge à 100 %.',
+        );
+        $msg = self::buildDualMessage($parts);
+        $files = array();
+        $png = $eqLogic->saveMapPng();
+        if ($png['ok']) {
+            $files[] = $png['path'];
+        }
+        log::add('LandroidRTK', 'info', 'Scheduler (' . $eqLogic->getHumanName() . '): mesure du temps de tonte terminée : ' . self::fmtDuration($entry['out_s']) . ' hors station, ' . self::fmtDuration($entry['total_s']) . ' au total, ' . $entry['returns'] . ' retour(s).');
+        self::sendNotifications(self::getConfig($eqLogic), strtoupper($eqLogic->getName()) . ' - MESURE DU TEMPS DE TONTE', $msg['html'], $msg['plain'], 'mow_end', $files);
+    }
+
     public static function evaluate($eqLogic) {
         $config = self::getConfig($eqLogic);
         self::syncWidgetCommands($eqLogic); // garde le widget à jour même si désactivé
+        // Notification de fin de tonte : vérifiée à chaque passage du cron,
+        // même si la programmation a été désactivée entre-temps.
+        self::checkMowEnd($eqLogic, $config);
+        self::trackTimingFromCmds($eqLogic);
         if (empty($config['enabled']) || $config['enabled'] != '1') {
             return;
         }
@@ -1185,6 +1880,8 @@ class LandroidRTKScheduler {
                 $state['last_mow_date'] = null;
                 $state['rain_interrupt_until'] = $now + (intval($config['rain_interrupt_minutes']) * 60);
                 $state['current_mow_started_at'] = null;
+                $state['mow_end_pending'] = null;
+                self::cancelTiming($eqLogic, 'abandonnée (pluie)');
                 $interrupted = true;
             }
             if ($state['last_notification_reason'] != 'rain' || $state['last_notification_date'] != $today) {
@@ -1359,10 +2056,20 @@ class LandroidRTKScheduler {
         if ($restarting_after_rain_interrupt) {
             $first_line .= " (reprise après un arrêt pluie 🏠➡️✂️)";
         }
+        // Alternance des formes : appliquée avant l'annonce, pas pour une reprise après pluie (même tonte).
+        $rotation = $restarting_after_rain_interrupt ? null : self::applyRotation($eqLogic, $config, $state);
         $msg_parts = array(
             $first_line,
-            "$emoji $condition_label",
         );
+        // Forme et angle réellement réglés sur le robot à cet instant (peut différer du plugin si l'utilisateur l'a forcé dans l'appli).
+        $pattern_line = self::patternLine($eqLogic);
+        if ($pattern_line !== null) {
+            $msg_parts[] = $pattern_line;
+        }
+        if ($rotation !== null && !$rotation['ok']) {
+            $msg_parts[] = '⚠️ Alternance des formes : « ' . $rotation['text'] . ' » non appliquée (' . $rotation['reason'] . '), forme actuelle conservée.';
+        }
+        $msg_parts[] = "$emoji $condition_label";
         if (!empty($config['temperature_cmd_id'])) {
             $temp_val = self::getTemperatureValue($config);
             if ($temp_val !== null && $temp_val !== '') {
@@ -1385,6 +2092,28 @@ class LandroidRTKScheduler {
 
         $state['last_mow_date'] = $today;
         $state['current_mow_started_at'] = $now;
+        $state['mow_end_pending'] = $now;
+        // Forme et angle de cette tonte : ceux qui viennent d'être appliqués, sinon ceux réglés sur le robot.
+        if (!$restarting_after_rain_interrupt) {
+            if ($rotation !== null && !empty($rotation['ok'])) {
+                $state['current_mow_pattern'] = $rotation['label'];
+                $state['current_mow_angle'] = $rotation['angle'];
+            } else {
+                list($cp, $ca) = self::robotPatternAndAngle($eqLogic);
+                $state['current_mow_pattern'] = $cp;
+                $state['current_mow_angle'] = ($ca === '' ? null : $ca);
+            }
+            // Forme jamais mesurée : on mesure cette tonte (historique alimenté sans rien envoyer de plus).
+            if (!empty($config['auto_measure_enabled']) && $config['auto_measure_enabled'] == '1'
+                && $state['current_mow_pattern'] !== null && $state['current_mow_pattern'] !== ''
+                && self::measuredDuration($eqLogic, $state['current_mow_pattern'], $state['current_mow_angle']) === null) {
+                if (self::beginAutoTiming($eqLogic, $now, $state['current_mow_pattern'], $state['current_mow_angle'])) {
+                    log::add('LandroidRTK', 'info', 'Scheduler (' . $eqLogic->getHumanName() . '): « ' . self::patternText($state['current_mow_pattern'], $state['current_mow_angle']) . ' » n\'a jamais été mesurée : mesure automatique de cette tonte.');
+                }
+            }
+        }
+        $planned = self::mowDuration($eqLogic, $config, $state);
+        log::add('LandroidRTK', 'info', 'Scheduler (' . $eqLogic->getHumanName() . '): notification de fin de tonte prévue vers ' . date('H:i', $now + $planned['seconds'] + self::MOW_END_MARGIN_MIN * 60) . ' (si la case est cochée ; durée ' . ($planned['measured'] ? 'mesurée pour cette forme' : 'estimée') . ' ' . intval(round($planned['seconds'] / 60)) . ' min + ' . self::MOW_END_MARGIN_MIN . ' min de marge ; le robot peut aussi la déclencher plus tôt en refermant sa tâche).');
         $state['last_notification_reason'] = null;
         self::saveState($eqLogic, $state);
 
@@ -1497,7 +2226,12 @@ class LandroidRTKScheduler {
             }
         }
 
-        if ($state['last_notification_reason'] == $reason && $state['last_notification_date'] == $today) {
+        // Toutes les raisons qui signifient « pas de tonte aujourd'hui » partagent UNE seule clé anti-doublon :
+        // sinon, au fil de l'après-midi, la raison évolue (humidité au-dessus du seuil → sous le seuil mais pas
+        // assez longtemps → fenêtre horaire refermée) et chaque changement renvoyait une notification de plus.
+        // Les raisons « en attente » (batterie, pluie, météo, espacement) gardent leur propre clé.
+        $reason_key = in_array($reason, array('humidity', 'humidity_wait', 'window_closed', 'temperature_low', 'temperature_high')) ? 'no_mow_today' : $reason;
+        if ($state['last_notification_reason'] == $reason_key && $state['last_notification_date'] == $today) {
             return; // déjà notifié aujourd'hui pour cette même raison
         }
         $humidity_val = self::getCmdValue($config['humidity_cmd_id']);
@@ -1563,7 +2297,7 @@ class LandroidRTKScheduler {
         log::add('LandroidRTK', 'info', 'Scheduler (' . $eqLogic->getHumanName() . '): ' . $built['plain']);
         log::add('LandroidRTK', 'debug', 'Scheduler (' . $eqLogic->getHumanName() . ', raison=' . $reason . '): ' . $built['plain']);
 
-        $state['last_notification_reason'] = $reason;
+        $state['last_notification_reason'] = $reason_key;
         $state['last_notification_date'] = $today;
         self::saveState($eqLogic, $state);
     }

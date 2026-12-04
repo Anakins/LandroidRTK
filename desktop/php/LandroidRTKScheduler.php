@@ -45,6 +45,34 @@ if (!isConnect()) {
         </div>
     </div>
 
+    <div class="alert alert-default" style="margin:10px; border:1px solid #ddd;" id="timing_box">
+        <strong><i class="fas fa-stopwatch"></i> Mesure du temps de tonte</strong>
+        <div style="margin:8px 0; padding:10px 15px; background:#fff3e0; border:1px solid #ff9800; border-left:5px solid #ff9800; border-radius:4px; color:#7a4100;">
+            <i class="fas fa-exclamation-triangle" style="color:#ef6c00;"></i>
+            <strong>Le bouton ci-dessous LANCE IMMÉDIATEMENT le robot</strong>, avec les notifications de départ habituelles (qui précisent qu'il s'agit d'une mesure : météo, humidité et horaires ne sont pas vérifiés). <strong>Ne le relancez pas ensuite à la main</strong> : la mesure part du clic. Elle se termine quand le robot est revenu à la station, chargé à 100 %, et n'en est pas reparti pendant l'attente réglée ci-dessous (il peut revenir se charger une ou deux fois avant de finir). Le robot doit être à la station.
+        </div>
+        <div style="display:flex; align-items:center; gap:8px; margin-bottom:8px;">
+            <label style="margin:0;">Repli : attente à la station, chargé à 100 %, avant de conclure :</label>
+            <input type="number" id="sched_timing_settle_minutes" class="form-control" min="0" max="60" style="width:80px;">
+            <span>min (0 à 60)</span>
+            <span id="sched_timing_settle_preview" class="text-muted"></span>
+        </div>
+        <span class="help-block" style="margin-top:0;">🤖 La fin est détectée <b>automatiquement</b> : tant que le robot indique une tonte en cours (pourcentage restant), une pause à la station est une recharge ; la mesure se termine quand il referme sa tâche de tonte. Ce réglage ne sert que si le robot ne fournit pas cette information. Enregistré avec le bouton « Sauvegarder la programmation » en haut de l'onglet. Par défaut : 30 min.</span>
+        <a class="btn btn-warning btn-sm" id="bt_timingStart"><i class="fas fa-play"></i> Lancer la mesure du temps de tonte</a>
+        <a class="btn btn-default btn-sm" id="bt_timingCancel" style="display:none;"><i class="fas fa-ban"></i> Annuler la mesure</a>
+        <span id="timing_status" style="margin-left:10px;"></span>
+        <div style="margin-top:10px;"><a class="btn btn-default btn-xs" id="bt_timingToggle" data-open="1"><i class="fas fa-chevron-up"></i> <span>Replier l'historique des mesures</span></a></div>
+        <div id="timing_history_wrap">
+        <table class="table table-condensed" style="margin-top:10px; margin-bottom:0;" id="table_timing">
+            <thead>
+                <tr><th>Date</th><th>Forme</th><th>Angle</th><th>Tonte (hors station)</th><th>Durée totale</th><th>Recharges en cours de tonte</th><th style="width:40px;"></th></tr>
+            </thead>
+            <tbody></tbody>
+        </table>
+        <span class="help-block" style="margin-bottom:0;">Les 15 dernières mesures sont conservées (5 formes en rotation × 3 mesures) (🗑️ en bout de ligne pour en supprimer une qui ne vous intéresse pas), avec la forme de tonte et l'angle réglés au moment du lancement : changez-les dans la tondeuse entre deux mesures pour les comparer.</span>
+        </div>
+    </div>
+
     <div id="schedule_errors" class="alert alert-danger" style="display:none; margin:10px;"></div>
 
     <form class="form-horizontal" id="schedule_form">
@@ -108,7 +136,25 @@ if (!isConnect()) {
                     <span>min (30 à 360, soit 6h max)</span>
                 </div>
                 <div class="col-sm-6 col-sm-offset-3" style="clear:both;">
-                    <span class="help-block">🌧️ Sert à détecter une vraie pluie pendant une tonte en cours (la tonte du jour est alors annulée, et le robot attend le délai réglé ci-dessous en section Pluie avant de repartir) tout en ignorant les fausses alertes qui arriveraient bien plus tard le même jour, une fois la tonte déjà terminée depuis longtemps. Distincte de la marge ci-dessus. Par défaut : 120 min.</span>
+                    <span class="help-block">🏁 La fin de tonte (notification et mesure du temps) est maintenant détectée automatiquement d'après la tâche du robot ; cette durée ne sert plus de repli que si le robot ne la fournit pas.<br>🌧️ Sert à détecter une vraie pluie pendant une tonte en cours (la tonte du jour est alors annulée, et le robot attend le délai réglé ci-dessous en section Pluie avant de repartir) tout en ignorant les fausses alertes qui arriveraient bien plus tard le même jour, une fois la tonte déjà terminée depuis longtemps. Distincte de la marge ci-dessus. Par défaut : 120 min.</span>
+                </div>
+            </div>
+            <div class="form-group">
+                <label class="col-sm-3 control-label">Durée selon la forme</label>
+                <div class="col-sm-6">
+                    <div class="checkbox" style="margin-top:0;">
+                        <label><input type="checkbox" id="sched_auto_measure"> Mesurer automatiquement la durée de tonte des formes pas encore mesurées</label>
+                    </div>
+                    <div class="checkbox">
+                        <label><input type="checkbox" id="sched_duration_by_pattern"> Régler l'heure de la notification de fin de tonte d'après la forme et l'angle de la tonte</label>
+                    </div>
+                </div>
+                <div class="col-sm-6 col-sm-offset-3" style="clear:both;">
+                    <span class="help-block">
+                        📐 <b>Mesure automatique</b> : quand la programmation lance une tonte avec une forme et un angle qui n'ont encore jamais été mesurés, le plugin mesure cette tonte (départ → dernier retour, recharges comprises) et l'ajoute à l'historique, sans notification supplémentaire. Chaque forme n'est mesurée qu'une fois ; les mesures du bouton comptent aussi.<br>
+                        🏁 <b>Fin de tonte selon la forme</b> : la notification est calée sur la durée mesurée pour la forme et l'angle de la tonte (moyenne des 3 dernières mesures) <b>+ 30 min de marge</b>, pour recevoir la carte quand le robot a vraiment fini. Une forme sans mesure utilise la durée estimée ci-dessus. Cocher cette option coche aussi la mesure automatique, pour que les formes manquantes se mesurent toutes seules.<br>
+                        ℹ️ Si le robot fournit sa tâche de tonte, la fin est détectée d'après elle (plus précis) ; ces durées servent quand il ne la fournit pas.
+                    </span>
                 </div>
             </div>
         </fieldset>
@@ -255,6 +301,33 @@ if (!isConnect()) {
         </fieldset>
 
         <fieldset>
+            <legend><i class="fas fa-th"></i> Alternance des formes de coupe</legend>
+            <div class="help-block" style="margin:0 15px 10px;">
+                Change la forme de coupe (Parallèle, Diamant, Damier ou Naturel) et son angle <b>avant chaque tonte lancée par la programmation</b>,
+                dans l'ordre de la liste (5 formes au maximum), puis recommence. Pas de changement pour une reprise après la pluie, ni si le robot n'est pas à la station.
+                La forme et l'angle réglés sur le robot sont rappelés dans les notifications de début et de fin de tonte. Naturel n'a pas d'angle.
+            </div>
+            <div class="form-group">
+                <label class="col-sm-3 control-label">Alterner à chaque tonte</label>
+                <div class="col-sm-6" style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+                    <label class="checkbox-inline" style="margin:0;"><input type="checkbox" id="sched_rotation_enabled" disabled> Activer</label>
+                    <span id="sched_rotation_hint" class="text-muted"></span>
+                </div>
+            </div>
+            <div class="form-group">
+                <label class="col-sm-3 control-label">Formes</label>
+                <div class="col-sm-8">
+                    <table class="table table-condensed" id="table_rotation" style="width:auto; margin-bottom:6px;">
+                        <thead><tr><th style="width:40px;">#</th><th style="width:180px;">Forme</th><th style="width:130px;">Angle (0 à 359°)</th><th></th><th></th></tr></thead>
+                        <tbody></tbody>
+                    </table>
+                    <a class="btn btn-sm btn-default" id="bt_addRotation"><i class="fas fa-plus"></i> Ajouter une forme</a>
+                    <div id="sched_rotation_next" class="text-muted" style="margin-top:8px;"></div>
+                </div>
+            </div>
+        </fieldset>
+
+        <fieldset>
             <legend><i class="fas fa-cloud-sun"></i> Météo</legend>
             <div class="help-block" style="margin:0 15px 10px;">
                 Nécessite un plugin météo tiers fournissant un code numérique de type OpenWeatherMap/WeatherAPI — par exemple
@@ -298,10 +371,11 @@ if (!isConnect()) {
             <ul style="margin:0 0 10px 15px; padding:0; font-size:0.9em; color:#666;">
                 <li><b>Reçoit "pas de tonte"</b> : envoyée en fin de journée si la tonte n'a pas pu avoir lieu.</li>
                 <li><b>Reçoit "erreur robot"</b> : envoyée si le robot signale une erreur.</li>
+                <li><b>Reçoit "fin de tonte"</b> (carte envoyée au format PNG) : envoyée dès que le robot a terminé sa tonte (tâche refermée, robot posé), les jours de tonte seulement. Les recharges en cours de tonte ne déclenchent rien. Si le robot ne donne pas cette information, elle part à la fin de la durée de tonte estimée (+ 30 min).</li>
             </ul>
             <table class="table table-condensed" id="table_notifications">
                 <thead>
-                    <tr><th style="width:25%;">Commande</th><th style="width:18%;">Titre</th><th style="width:11%;">HTML (&lt;br/&gt;)</th><th style="width:18%;">Reçoit "pas de tonte"</th><th style="width:18%;">Reçoit "erreur robot"</th><th></th></tr>
+                    <tr><th style="width:22%;">Commande</th><th style="width:15%;">Titre</th><th style="width:10%;">HTML (&lt;br/&gt;)</th><th style="width:14%;">Reçoit "pas de tonte"</th><th style="width:14%;">Reçoit "erreur robot"</th><th style="width:15%;">Reçoit "fin de tonte" (carte envoyée au format PNG)</th><th></th></tr>
                 </thead>
                 <tbody></tbody>
             </table>
@@ -330,6 +404,7 @@ if (!isConnect()) {
         <td style="text-align:center;"><input type="checkbox" class="notif_html"></td>
         <td style="text-align:center;"><input type="checkbox" class="notif_no_mow" checked></td>
         <td style="text-align:center;"><input type="checkbox" class="notif_error"></td>
+        <td style="text-align:center;"><input type="checkbox" class="notif_mow_end"></td>
         <td>
             <a class="btn btn-default btn-xs bt_testNotifRow"><i class="fas fa-paper-plane"></i></a>
             <a class="btn btn-danger btn-xs bt_removeRow"><i class="fas fa-trash"></i></a>
