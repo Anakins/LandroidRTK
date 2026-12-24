@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.14.6 (2026-12-24)
+- Pannes passagères du cloud Worx ou du réseau (« Serveur Worx indisponible ou injoignable », délai dépassé) : un incident isolé est désormais un **avertissement** dans le journal, plus une erreur. Le plugin réessaie tout seul à la minute suivante ; ce n'est une erreur (remontée dans le centre de messages Jeedom) qu'après 5 échecs consécutifs. Le compteur repart à zéro dès qu'un appel réussit.
+
 ## 1.14.5 (2026-11-21)
 - Identifiants Worx refusés (HTTP 400/401/403 à l'authentification) : le journal affiche maintenant un message clair (« Identifiants Worx refusés… vérifiez l'e-mail et le mot de passe ») au lieu d'une trace Python de 30 lignes, et la session HTTP est refermée proprement (plus de « Unclosed client session »).
 - Les tentatives sont suspendues 15 min après un refus d'identifiants (10 min après une limite de débit), au lieu de réessayer chaque minute (des milliers de tentatives pouvaient bloquer davantage le compte). La reprise est immédiate dès que l'e-mail ou le mot de passe est modifié dans la configuration.
