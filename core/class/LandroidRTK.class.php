@@ -145,6 +145,7 @@ class LandroidRTK extends eqLogic {
             return null;
         }
         self::$authBlocked = false;
+        self::$softFailure = false;
 
         $python = self::getVenvPython();
         if (!file_exists($python)) {
@@ -173,7 +174,7 @@ class LandroidRTK extends eqLogic {
         log::add('LandroidRTK', 'debug', 'callHelper(): code retour=' . $return_code . ' sortie=' . substr(self::redactRawOutput($raw), 0, 500));
 
         if ($return_code == 124) {
-            log::add('LandroidRTK', 'error', 'Worx: délai dépassé (60s) en contactant l\'API Worx (réseau lent, ou identifiants incorrects bloquant l\'authentification).');
+            self::logTransientFailure('Délai dépassé (60 s) en contactant l\'API Worx (réseau lent, serveur Worx surchargé ou identifiants bloquant l\'authentification).');
             return null;
         }
 
@@ -183,8 +184,12 @@ class LandroidRTK extends eqLogic {
             return null;
         }
         if (isset($decoded['error'])) {
-            log::add('LandroidRTK', 'error', 'Worx: ' . $decoded['error']);
             $kind = $decoded['kind'] ?? '';
+            if ($kind == 'server') {
+                self::logTransientFailure($decoded['error']);
+                return null;
+            }
+            log::add('LandroidRTK', 'error', 'Worx: ' . $decoded['error']);
             if ($kind == 'auth' || $kind == 'rate') {
                 $minutes = ($kind == 'auth') ? 15 : 10;
                 cache::set('LandroidRTK::authblock', array('hash' => $cred_hash, 'until' => time() + $minutes * 60, 'kind' => $kind, 'message' => $decoded['error']));
@@ -192,7 +197,25 @@ class LandroidRTK extends eqLogic {
             }
             return null;
         }
+        cache::set('LandroidRTK::transient_fails', 0);
+        self::$softFailure = false;
         return $decoded;
+    }
+
+    /**
+     * Panne passagère du cloud Worx ou du réseau (serveur injoignable, délai dépassé) : le plugin réessaie
+     * tout seul au cycle suivant. Un seul incident isolé n'est donc qu'un AVERTISSEMENT ; ce n'est une
+     * ERREUR (visible dans le centre de messages Jeedom) qu'après plusieurs échecs consécutifs.
+     */
+    const TRANSIENT_FAILS_BEFORE_ERROR = 5;
+    private static $softFailure = false;
+
+    private static function logTransientFailure($message) {
+        $n = intval(cache::byKey('LandroidRTK::transient_fails')->getValue(0)) + 1;
+        cache::set('LandroidRTK::transient_fails', $n);
+        self::$softFailure = ($n < self::TRANSIENT_FAILS_BEFORE_ERROR);
+        $level = self::$softFailure ? 'warning' : 'error';
+        log::add('LandroidRTK', $level, 'Worx: ' . $message . ' (échec passager n°' . $n . ' de suite' . (self::$softFailure ? ', erreur à partir du n°' . self::TRANSIENT_FAILS_BEFORE_ERROR : '') . ')');
     }
 
     /* ---------------------------------------------------------------- */
@@ -440,7 +463,7 @@ class LandroidRTK extends eqLogic {
         $data = self::callHelper(array('status', $this->getLogicalId()));
         if ($data === null) {
             // Appel suspendu après un refus d'identifiants : déjà expliqué (une fois) dans le journal, pas de message répété chaque minute.
-            log::add('LandroidRTK', self::$authBlocked ? 'debug' : 'error', 'refreshStatus(): callHelper() a échoué pour ' . $this->getLogicalId() . ' (voir logs ci-dessus pour la raison précise)');
+            log::add('LandroidRTK', self::$authBlocked ? 'debug' : (self::$softFailure ? 'warning' : 'error'), 'refreshStatus(): callHelper() a échoué pour ' . $this->getLogicalId() . ' (voir logs ci-dessus pour la raison précise)');
             return false;
         }
         log::add('LandroidRTK', 'debug', 'refreshStatus(): données reçues = ' . json_encode(self::redactForLog($data)));
